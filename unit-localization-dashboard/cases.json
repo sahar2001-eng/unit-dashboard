@@ -30,23 +30,11 @@
    "cases": [
     {
      "id": "2.1",
-     "title": "Uneven lighting across the frame — one side dimmer than the other"
+     "title": "Flashlight from one side — one side of the frame brighter than the other"
     },
     {
      "id": "2.2",
-     "title": "Glare or bright spot on tape or floor"
-    },
-    {
-     "id": "2.3",
-     "title": "Shadow across the grid — from the robot, a person, or an object"
-    },
-    {
-     "id": "2.4",
-     "title": "Too dark — weak contrast"
-    },
-    {
-     "id": "2.5",
-     "title": "Too bright — washed out, contrast lost"
+     "title": "Flashlight from under the robot — a bright patch on the floor next to the tape"
     }
    ]
   },
