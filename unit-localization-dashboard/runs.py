@@ -226,6 +226,9 @@ def upload():
     case = (request.form.get("case") or info.get("case") or "").strip()
     if case and case not in case_ids(tile):
         case = ""
+    clip = clean_clip({"from": request.form.get("clip_from"), "to": request.form.get("clip_to"),
+                       "label": request.form.get("clip_label")}, nrows) \
+        or clean_clip(info.get("clip"), nrows)
     meta = {
         "id": rid,
         "name": (request.form.get("name") or info.get("name") or f.filename)[:120],
@@ -238,6 +241,7 @@ def upload():
         "rows": nrows,
         "info": info,
         "has_log": "log.txt" in names,
+        "clip": clip,
     }
     write_meta(rid, meta)
     return jsonify({"id": rid, "rows": nrows})
@@ -275,6 +279,36 @@ def set_case(rid):
     m["case"] = case
     write_meta(rid, m)
     return jsonify({"ok": True, "case": case})
+
+
+def clean_clip(c, nrows):
+    """The run's event clip: pictures from..to (rows of frames.csv = pictures
+    of video.mp4, both included) and a short label. None when not set."""
+    if not isinstance(c, dict):
+        return None
+    try:
+        a, b = int(c.get("from")), int(c.get("to"))
+    except (TypeError, ValueError):
+        return None
+    a, b = max(0, min(a, b)), min(nrows - 1, max(a, b))
+    if b <= a:
+        return None
+    return {"from": a, "to": b, "label": str(c.get("label") or "")[:80]}
+
+
+@bp.route("/api/runs/<rid>/clip", methods=["POST"])
+def set_clip(rid):
+    """Set ({from, to, label}) or clear ({}) the event clip. Like notes: no
+    password, it only marks a stretch of the run."""
+    m = read_meta(rid)
+    if not m:
+        return jsonify({"error": "not found"}), 404
+    body = request.json or {}
+    m["clip"] = clean_clip(body, int(m.get("rows") or 0)) if body else None
+    if body and not m["clip"]:
+        return jsonify({"error": "clip needs from < to inside the run"}), 400
+    write_meta(rid, m)
+    return jsonify({"ok": True, "clip": m["clip"]})
 
 
 @bp.route("/api/runs/<rid>/notes", methods=["POST"])

@@ -20,3 +20,17 @@ body.runs .live dd{font-size:18px}
   body.runs .scope{grid-template-columns:1fr}
   body.runs .lower.four{grid-template-columns:1fr}
 }
+
+/* speed buttons + event clip (2026-12-01) */
+body.runs .speed-row{display:flex;align-items:center;gap:6px;flex-wrap:wrap;padding:8px 10px;border-top:1px solid var(--line)}
+body.runs .speed-row span{font-size:12px;color:var(--muted,#5b6270);margin-right:4px}
+body.runs .speed-row .rate.on{background:#16215C;color:#fff;border-color:#16215C}
+body.runs .clip-box{border-top:2px solid #D9840A}
+body.runs .clip-box video{width:100%;display:block;background:#000}
+body.runs .clip-label{margin:6px 10px;font-size:13px;color:#E8EBF4}
+body.runs .clip-label b{color:#F3B35B}
+body.runs .clip-label .muted{color:#AEB5C8}
+body.runs .clip-edit{margin-top:14px;display:flex;flex-direction:column;gap:6px}
+body.runs .clip-edit .clip-btns{display:flex;gap:6px;flex-wrap:wrap}
+body.runs .clip-edit input{border:1.5px solid var(--line-strong);border-radius:7px;padding:6px 8px;background:var(--paper)}
+body.runs .clip-band{fill:#D9840A;opacity:.16}

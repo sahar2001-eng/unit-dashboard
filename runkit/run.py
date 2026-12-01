@@ -76,18 +76,45 @@ def kit_hash():
     return h.hexdigest()[:10]
 
 
+DOCKER = "docker"
+# where Docker Desktop puts its command on a Mac; a Terminal opened before the
+# install (or a per-user install) may not have it on PATH yet
+DOCKER_PLACES = ("/usr/local/bin/docker", "/opt/homebrew/bin/docker",
+                 os.path.expanduser("~/.docker/bin/docker"),
+                 "/Applications/Docker.app/Contents/Resources/bin/docker")
+
+
+def find_docker():
+    global DOCKER
+    p = shutil.which("docker")
+    if not p:
+        p = next((x for x in DOCKER_PLACES if os.path.isfile(x) and os.access(x, os.X_OK)), None)
+    if not p:
+        return False
+    DOCKER = p
+    # its helpers (docker-credential-desktop, buildx) sit next to it
+    d = os.path.dirname(os.path.realpath(p))
+    path = os.environ.get("PATH", "").split(os.pathsep)
+    for extra in (os.path.dirname(p), d):
+        if extra not in path:
+            path.append(extra)
+    os.environ["PATH"] = os.pathsep.join(path)
+    return True
+
+
 def image():
     """The kit's Docker image, built the first time (and after a kit change)."""
     if os.environ.get("RUNKIT_LOCAL"):      # testing on a Linux x64 PC: no Docker
         return None
-    if not shutil.which("docker"):
-        die("Docker is not installed. Install Docker Desktop (docker.com), open it once, then run this again.")
-    if subprocess.run(["docker", "info"], capture_output=True).returncode:
+    if not find_docker():
+        die("Docker is not installed (no 'docker' command found). Install Docker Desktop "
+            "(docker.com), open it once, open a NEW Terminal window, then run this again.")
+    if subprocess.run([DOCKER, "info"], capture_output=True).returncode:
         die("Docker is installed but not running. Open Docker Desktop, wait until it says it is running, then try again.")
     tag = "gridcam-runkit:" + kit_hash()
-    if subprocess.run(["docker", "image", "inspect", tag], capture_output=True).returncode:
+    if subprocess.run([DOCKER, "image", "inspect", tag], capture_output=True).returncode:
         say("building the run kit image (first time only, a few minutes) ...")
-        r = subprocess.run(["docker", "build", "--platform", "linux/amd64", "-t", tag, KIT])
+        r = subprocess.run([DOCKER, "build", "--platform", "linux/amd64", "-t", tag, KIT])
         if r.returncode:
             die("the Docker build failed (see above)")
     return tag
@@ -101,7 +128,7 @@ def in_docker(tag, mounts, args):
         if r.returncode:
             die("the run kit stopped with an error (see above)")
         return
-    cmd = ["docker", "run", "--rm", "--platform", "linux/amd64"]
+    cmd = [DOCKER, "run", "--rm", "--platform", "linux/amd64"]
     for host, inside, ro in mounts:
         cmd += ["-v", "%s:%s%s" % (host, inside, ":ro" if ro else "")]
     r = subprocess.run(cmd + [tag] + args)
@@ -147,6 +174,135 @@ def get_json(url, timeout=3):
             return json.loads(r.read().decode())
     except Exception:                       # noqa: BLE001
         return None
+
+
+def drive_window(L, fps):
+    """(first, last) picture of the DRIVE itself in a recording: after a turn
+    (the longest stretch > 20 pictures with no fix or |angle| > 8 deg), from
+    when X starts moving toward the first junction pass, to when X is within
+    3 mm of where the robot finally parks; padded by 0.3 s. So: no turn, no
+    standing, no slow parking crawl.
+    L = the meta.jsonl entries. None when no drive is found."""
+    def num(e, k):
+        try:
+            return float(e["kv"].get(k, ""))
+        except (TypeError, ValueError):
+            return None
+    xs = [num(e, "x") for e in L]
+    th = [num(e, "th") for e in L]
+    start = 0
+    # the turn: while turning the stream carries no fix at all (or a large
+    # angle) -- the longest such stretch, if it is long
+    turn = [i for i, v in enumerate(th) if v is None or abs(v) > 8]
+    if turn:
+        runs, cur = [], [turn[0]]
+        for i in turn[1:]:
+            if i - cur[-1] <= 5:
+                cur.append(i)
+            else:
+                runs.append(cur)
+                cur = [i]
+        runs.append(cur)
+        big = max(runs, key=len)
+        if len(big) > 20:
+            start = big[-1] + 1
+    # junction passes: X jumps by > 25 mm between two near pictures (the
+    # next junction comes into view); X moves one way between passes
+    v = [i for i in range(start, len(L)) if xs[i] is not None]
+    jumps = [v[k] for k in range(1, len(v))
+             if v[k] - v[k - 1] <= 8 and abs(xs[v[k]] - xs[v[k - 1]]) > 25]
+    if not jumps:
+        return None
+    steps = [xs[v[k]] - xs[v[k - 1]] for k in range(1, len(v))
+             if jumps[0] <= v[k] <= jumps[-1] and abs(xs[v[k]] - xs[v[k - 1]]) <= 25]
+    sgn = 1 if sum(1 for d in steps if d > 0) >= len(steps) / 2 else -1
+    # start: walk back from the first pass while X still moves the drive's way
+    k = v.index(jumps[0]) - 1
+    while k > 0 and sgn * (xs[v[k]] - xs[v[k - 1]]) >= 0.15 and v[k] - v[k - 1] <= 8:
+        k -= 1
+    a = v[max(k, 0)]
+    # end: the robot parks on the last junction; stop from when X stays
+    # within 3 mm of where it finally stands (crawl + standing are cut)
+    tail = [xs[i] for i in v[-15:]]
+    rest = sorted(tail)[len(tail) // 2]
+    k = len(v) - 1                       # back from the end while settled
+    while k > 0 and abs(xs[v[k - 1]] - rest) < 3.0:
+        k -= 1
+    b = v[k]
+    pad = int(round(0.3 * fps))
+    return max(0, a - pad), min(len(L) - 1, b + pad)
+
+
+def trim(rawd, first, last):
+    """Keep pictures first..last of a recording (meta.jsonl order); the rest
+    goes to <run>/trimmed/. Run 'pack' again afterwards."""
+    meta = os.path.join(rawd, "meta.jsonl")
+    L = [json.loads(l) for l in open(meta)]
+    keep = L[first:last + 1]
+    if len(keep) < 2:
+        die("nothing left after trimming")
+    out = os.path.join(os.path.dirname(rawd), "trimmed")
+    os.makedirs(out, exist_ok=True)
+    if not os.path.exists(meta + ".full"):
+        shutil.copy(meta, meta + ".full")
+    for e in L[:first] + L[last + 1:]:
+        p = os.path.join(rawd, e["file"])
+        if os.path.exists(p):
+            os.rename(p, os.path.join(out, e["file"]))
+    with open(meta, "w") as f:
+        for e in keep:
+            f.write(json.dumps(e) + "\n")
+    say("trimmed to pictures %d-%d of %d (%.1f s cut at the start, %.1f s at the end)" % (
+        first, last, len(L), keep[0]["pc_t"] - L[0]["pc_t"], L[-1]["pc_t"] - keep[-1]["pc_t"]))
+
+
+def cmd_trim(a):
+    """run.py trim <folder> [FROM TO]: cut a recording to the drive only
+    (auto: no turn, no parking) or to pictures FROM..TO, then re-pack."""
+    folder = os.path.abspath(a.folder)
+    rawd = os.path.join(folder, "raw")
+    L = [json.loads(l) for l in open(os.path.join(rawd, "meta.jsonl"))]
+    if a.range:
+        first, last = int(a.range[0]), int(a.range[1])
+    else:
+        dur = (L[-1]["pc_t"] - L[0]["pc_t"]) or 1
+        w = drive_window(L, len(L) / dur)
+        if not w:
+            die("no drive found in this recording")
+        first, last = w
+    trim(rawd, first, last)
+    in_docker(image(), [(folder, "/out", False)], ["pack", "/out"])
+    say("run folder: " + folder)
+
+
+def drop_stale(rawd):
+    """The camera re-sends its LAST live-view picture to a new viewer, so a
+    recording can start with a picture from the previous one (seen
+    2026-12-01: 27438 frames old). Drop leading pictures whose camera frame
+    number is more than 50 frames from the next one."""
+    meta = os.path.join(rawd, "meta.jsonl")
+    L = [json.loads(l) for l in open(meta)]
+
+    def fr(e):
+        try:
+            return int(e["kv"].get("frame", ""))
+        except ValueError:
+            return None
+    k = 0
+    while k + 1 < len(L) and fr(L[k]) is not None and fr(L[k + 1]) is not None \
+            and abs(fr(L[k + 1]) - fr(L[k])) > 50:
+        k += 1
+    if not k:
+        return
+    os.rename(meta, meta + ".orig")
+    with open(meta, "w") as f:
+        for e in L[k:]:
+            f.write(json.dumps(e) + "\n")
+    for e in L[:k]:
+        p = os.path.join(rawd, e["file"])
+        if os.path.exists(p):
+            os.rename(p, os.path.join(os.path.dirname(rawd), "stale_" + e["file"]))
+    say("dropped %d stale picture(s) from before this recording" % k)
 
 
 def cmd_record(a):
@@ -214,6 +370,7 @@ def cmd_record(a):
     if not n:
         shutil.rmtree(out, ignore_errors=True)
         die("nothing was recorded")
+    drop_stale(rawd)
     in_docker(image(), [(out, "/out", False)], ["pack", "/out"])
     say("run folder: " + out)
     if a.upload:
@@ -228,7 +385,63 @@ def token():
     return t.strip()
 
 
-def upload(folder, site, case=None, name=None):
+def auto_clip(folder):
+    """Find the event (obstacle, glare, ...) in the camera's own numbers:
+    pictures where it found nothing, flagged a suspect fix, or where Y or the
+    angle jump away from their usual value. The biggest cluster, padded by
+    1 s each side. Returns (from, to) picture numbers or None."""
+    import csv
+    import statistics as st
+    rows = list(csv.DictReader(open(os.path.join(folder, "frames.csv"))))
+    try:
+        vfps = float(json.load(open(os.path.join(folder, "info.json"))).get("video_fps") or 30)
+    except (OSError, ValueError):
+        vfps = 30.0
+
+    def num(v):
+        try:
+            return float(v)
+        except (TypeError, ValueError):
+            return None
+    ys = [num(r.get("y_mm")) for r in rows]
+    ths = [num(r.get("theta_deg")) for r in rows]
+    ym = st.median([v for v in ys if v is not None] or [0])
+    tm = st.median([v for v in ths if v is not None] or [0])
+    # the robot standing at the start/end is not the event: only moving pictures
+    xs = [num(r.get("x_mm")) for r in rows]
+    moving = [False] * len(rows)
+    for i in range(1, len(rows)):
+        if xs[i] is not None and xs[i - 1] is not None and abs(xs[i] - xs[i - 1]) > 0.3:
+            moving[i] = True
+    idx = [i for i, m in enumerate(moving) if m]
+    if not idx:
+        return None
+    lo, hi = idx[0], idx[-1]
+    bad = []
+    for i in range(lo, hi + 1):
+        r = rows[i]
+        tier = (r.get("tier") or "").strip()
+        if tier in ("", "-", "none") or r.get("suspect") in ("1", "True", "true") \
+                or (ys[i] is not None and abs(ys[i] - ym) > 3.0) \
+                or (ths[i] is not None and abs(ths[i] - tm) > 3.0):
+            bad.append(i)
+    if not bad:
+        return None
+    gap = max(2, int(vfps * 0.5))
+    groups, cur = [], [bad[0]]
+    for i in bad[1:]:
+        if i - cur[-1] <= gap:
+            cur.append(i)
+        else:
+            groups.append(cur)
+            cur = [i]
+    groups.append(cur)
+    g = max(groups, key=len)
+    pad = int(round(vfps))
+    return max(0, g[0] - pad), min(len(rows) - 1, g[-1] + pad)
+
+
+def upload(folder, site, case=None, name=None, clip=None, clip_label=""):
     folder = os.path.abspath(folder)
     miss = [f for f in RUN_FILES[:3] if not os.path.isfile(os.path.join(folder, f))]
     if miss:
@@ -248,6 +461,12 @@ def upload(folder, site, case=None, name=None):
         fields.append(("case", case))
     if name:
         fields.append(("name", name))
+    if clip and clip[0] == "auto":
+        clip = auto_clip(folder)
+        say("event clip (auto): " + ("pictures %d-%d" % clip if clip else "nothing found, no clip"))
+    if clip:
+        fields += [("clip_from", str(int(clip[0]))), ("clip_to", str(int(clip[1]))),
+                   ("clip_label", clip_label or "event")]
     pre = b"".join(("--%s\r\nContent-Disposition: form-data; name=\"%s\"\r\n\r\n%s\r\n" % (b, k, v)).encode()
                    for k, v in fields)
     pre += ("--%s\r\nContent-Disposition: form-data; name=\"run\"; filename=\"%s\"\r\n"
@@ -286,7 +505,7 @@ def upload(folder, site, case=None, name=None):
 
 
 def cmd_upload(a):
-    upload(a.folder, a.site, a.case, a.name)
+    upload(a.folder, a.site, a.case, a.name, a.clip, a.clip_label)
 
 
 def main():
@@ -324,10 +543,17 @@ def main():
     u = sub.add_parser("upload", help="send a run folder to the site")
     u.add_argument("folder")
     u.add_argument("--name")
+    u.add_argument("--clip", nargs="+", metavar="auto|FROM TO",
+                   help="event clip: 'auto' (found in the camera's numbers) or picture numbers FROM TO")
+    u.add_argument("--clip-label", default="", help="what happens in the clip, e.g. 'obstacle'")
     common(u, up=False)
 
+    t = sub.add_parser("trim", help="cut a recording to the drive only (no turn, no parking), then re-pack")
+    t.add_argument("folder")
+    t.add_argument("range", nargs="*", metavar="FROM TO", help="picture numbers to keep (default: found automatically)")
+
     a = ap.parse_args()
-    {"video": cmd_video, "record": cmd_record, "upload": cmd_upload}[a.what](a)
+    {"video": cmd_video, "record": cmd_record, "upload": cmd_upload, "trim": cmd_trim}[a.what](a)
 
 
 if __name__ == "__main__":

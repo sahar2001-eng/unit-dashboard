@@ -10,6 +10,7 @@ const esc = (s) => String(s == null ? "" : s).replace(/[&<>"']/g,
   (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 
 let RUN = null, CMP = null, CHARTS = [], ALL = [], TILE = 0, CASE_FILTER = "", CUR = 0;
+let CLIP = null, RATE = 1;
 const CASES = { 1: null, 2: null };
 let CASE_TILE = 1;
 
@@ -95,6 +96,8 @@ async function openRun(id) {
   $("#dlLog").hidden = !m.has_log;
   $("#dlLog").href = `/media3/${id}/log.txt`;
   $("#notes").value = m.notes || "";
+  CLIP = m.clip || null;
+  showClip();
   await drawCase(m);
   fillCmpSel();
   drawCards(m);
@@ -184,6 +187,13 @@ function seekHandlers(svg) {
   svg.addEventListener("pointermove", (e) => { if (e.buttons) seek(e); });
 }
 
+function addBand(svg, y1, y2) {        // the event clip, shaded
+  if (!CLIP || !RUN) return;
+  const a = RUN.t[CLIP.from], b = RUN.t[CLIP.to];
+  if (a == null || b == null) return;
+  svg.appendChild(el("rect", { class: "clip-band", x: XT(a), y: y1, width: Math.max(1, XT(b) - XT(a)), height: y2 - y1 }));
+}
+
 function addHead(svg, y1, y2) {
   const head = el("line", { class: "playhead", x1: GEO.L, x2: GEO.L, y1, y2, opacity: 0 });
   svg.appendChild(head);
@@ -229,6 +239,7 @@ function lineChart(title, key, unit, col, color, H, fixed) {
     tx.textContent = Math.abs(v) >= 100 ? v.toFixed(0) : v.toFixed(1);
     svg.appendChild(tx);
   });
+  addBand(svg, T, H - B);
   if (d2) svg.appendChild(el("path", { class: "trace cmp", d: pathOf(CMP, d2, Y) }));
   svg.appendChild(el("path", { class: "trace", d: pathOf(RUN, d, Y), stroke: color }));
   d.forEach((v, i) => { if (v != null && d[i - 1] == null && d[i + 1] == null)
@@ -248,6 +259,7 @@ function strip(title, key, unit, vals, colorOf, H = 22) {
     svg.appendChild(el("rect", { x: x1, y: 4, width: Math.max(0.8, x2 - x1 + 0.8), height: H - 10, fill: colorOf(vals[i]), rx: 1 }));
     i = j + 1;
   }
+  addBand(svg, 0, H);
   addHead(svg, 0, H);
   seekHandlers(svg);
   return wrap;
@@ -478,6 +490,45 @@ function upload(file) {
 function showErr(t) { $("#uploadError").hidden = false; $("#uploadError").textContent = t; }
 
 /* ------------------------------------------------------------- wiring */
+/* ------------------------------------------------------------- speed + event clip */
+const vt = (i) => (i + 0.5) / RUN.vfps;          // video time of picture i
+
+function applyRate(r) {
+  RATE = r;
+  ["#video", "#video2", "#clipVideo"].forEach((s) => { const v = $(s); if (v) v.playbackRate = r; });
+  document.querySelectorAll(".rate").forEach((b) => b.classList.toggle("on", +b.dataset.rate === r));
+}
+
+function showClip() {
+  const box = $("#clipBox"), cv = $("#clipVideo");
+  $("#clipLabelIn").value = CLIP ? CLIP.label || "" : "";
+  if (!RUN || !CLIP) { box.hidden = true; cv.removeAttribute("src"); return; }
+  box.hidden = false;
+  $("#clipName").textContent = CLIP.label || "(no label)";
+  const a = RUN.t[CLIP.from], b = RUN.t[CLIP.to];
+  $("#clipSpan").textContent = `pictures ${CLIP.from}–${CLIP.to} · ${a.toFixed(2)}–${b.toFixed(2)} s · ` +
+    `${(b - a).toFixed(2)} s long · loops`;
+  const src = `/media3/${RUN.id}/video.mp4`;
+  if (!cv.src.endsWith(src)) { cv.src = src; cv.load(); }
+  const go = () => { cv.currentTime = vt(CLIP.from); cv.playbackRate = RATE; };
+  if (cv.readyState) go(); else cv.addEventListener("loadedmetadata", go, { once: true });
+}
+
+async function saveClip(c) {
+  if (!RUN) return;
+  const r = await jpost(`/api/runs/${RUN.id}/clip`, c || {});
+  if (r.error) { alert(r.error); return; }
+  CLIP = r.clip; showClip(); buildCharts(); showRow(CUR, false);
+}
+
+function clipLoop() {                     // keep the clip video inside from..to
+  const cv = $("#clipVideo");
+  if (!RUN || !CLIP || !cv.readyState) return;
+  const a = vt(CLIP.from), b = vt(CLIP.to);
+  if (cv.currentTime > b || cv.currentTime < a - 0.25 / RUN.vfps) cv.currentTime = a;
+  if (!cv.paused || cv.seeking) showRow(Math.floor(cv.currentTime * RUN.vfps), false);
+}
+
 function init() {
   $("#token").value = tokenGet();
   loadRuns(new URLSearchParams(location.search).get("run") || undefined);
@@ -515,6 +566,24 @@ function init() {
     if (e.key === "ArrowRight") { e.preventDefault(); v.pause(); showRow(CUR + 1, true); }
   });
   $("#cmpSel").onchange = (e) => setCompare(e.target.value);
+
+  document.querySelectorAll(".rate").forEach((b) => (b.onclick = () => applyRate(+b.dataset.rate)));
+  ["#video", "#video2", "#clipVideo"].forEach((s) => $(s).addEventListener("loadedmetadata", (e) => (e.target.playbackRate = RATE)));
+  const cv = $("#clipVideo");
+  cv.addEventListener("play", () => { v.pause(); });
+  v.addEventListener("play", () => { cv.pause(); });
+  cv.addEventListener("timeupdate", clipLoop);
+  cv.addEventListener("seeked", clipLoop);
+  if (cv.requestVideoFrameCallback) {     // frame-exact loop where the browser allows
+    const tick = () => { clipLoop(); cv.requestVideoFrameCallback(tick); };
+    cv.requestVideoFrameCallback(tick);
+  }
+  $("#clipFrom").onclick = () => { if (!RUN) return; const to = CLIP ? CLIP.to : Math.min(RUN.n - 1, CUR + Math.round(RUN.vfps * 2));
+    saveClip({ from: CUR, to: Math.max(to, CUR + 1), label: $("#clipLabelIn").value }); };
+  $("#clipTo").onclick = () => { if (!RUN) return; const from = CLIP ? CLIP.from : Math.max(0, CUR - Math.round(RUN.vfps * 2));
+    saveClip({ from: Math.min(from, CUR - 1), to: CUR, label: $("#clipLabelIn").value }); };
+  $("#clipClear").onclick = () => saveClip(null);
+  $("#clipLabelIn").addEventListener("change", () => { if (CLIP) saveClip({ ...CLIP, label: $("#clipLabelIn").value }); });
 
   $("#runName").addEventListener("blur", () => {
     if (!RUN) return;

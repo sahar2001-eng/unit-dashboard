@@ -95,6 +95,18 @@
             <p class="cmp-label">Compared with: <b id="cmpName"></b></p>
             <video id="video2" preload="auto" playsinline muted></video>
           </div>
+          <div class="speed-row" id="speedRow">
+            <span>Speed</span>
+            <button class="btn small rate" data-rate="0.1">0.1×</button>
+            <button class="btn small rate" data-rate="0.25">0.25×</button>
+            <button class="btn small rate" data-rate="0.5">0.5×</button>
+            <button class="btn small rate on" data-rate="1">1×</button>
+            <button class="btn small rate" data-rate="2">2×</button>
+          </div>
+          <div id="clipBox" class="clip-box" hidden>
+            <p class="clip-label">Event clip: <b id="clipName"></b> <span id="clipSpan" class="muted"></span></p>
+            <video id="clipVideo" controls preload="auto" playsinline muted></video>
+          </div>
         </div>
 
         <div class="readout">
@@ -116,6 +128,15 @@
           <div class="step">
             <button id="prevF" class="btn small" title="Previous frame (←)">◀ frame</button>
             <button id="nextF" class="btn small" title="Next frame (→)">frame ▶</button>
+          </div>
+          <div class="clip-edit">
+            <span>Event clip <span class="muted small">(the short video: the obstacle / event only)</span></span>
+            <div class="clip-btns">
+              <button id="clipFrom" class="btn small" title="The clip starts at the frame shown now">start = this frame</button>
+              <button id="clipTo" class="btn small" title="The clip ends at the frame shown now">end = this frame</button>
+              <button id="clipClear" class="btn small">clear</button>
+            </div>
+            <input id="clipLabelIn" placeholder="what happens (e.g. obstacle on the road)" maxlength="80">
           </div>
           <label class="cmp-pick">
             <span>Compare with</span>
